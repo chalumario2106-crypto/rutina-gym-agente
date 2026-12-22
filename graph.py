@@ -70,6 +70,23 @@ def get_llm():
     )
 
 
+def extraer_texto(response) -> str:
+    """Algunos modelos devuelven response.content como texto simple,
+    otros como una lista de partes. Esta función normaliza ambos casos."""
+    contenido = response.content
+    if isinstance(contenido, str):
+        return contenido.strip()
+    if isinstance(contenido, list):
+        partes = []
+        for parte in contenido:
+            if isinstance(parte, str):
+                partes.append(parte)
+            elif isinstance(parte, dict):
+                partes.append(parte.get("text", ""))
+        return "".join(partes).strip()
+    return str(contenido).strip()
+
+
 # ---------------------------------------------------------------------------
 # 3. Nodos
 # ---------------------------------------------------------------------------
@@ -93,7 +110,7 @@ Reporte del usuario:
 "{state['reporte_texto']}"
 """
     response = llm.invoke(prompt)
-    texto = response.content.strip()
+    texto = extraer_texto(response)
 
     # Limpieza por si el modelo agrega ```json ... ```
     texto = texto.replace("```json", "").replace("```", "").strip()
@@ -166,7 +183,7 @@ Responde SOLO en este formato JSON, sin texto adicional:
 }}
 """
     response = llm.invoke(prompt)
-    texto = response.content.strip().replace("```json", "").replace("```", "").strip()
+    texto = extraer_texto(response).replace("```json", "").replace("```", "").strip()
 
     try:
         evaluacion = json.loads(texto)
