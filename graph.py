@@ -1,15 +1,21 @@
 """
 Agente de evaluación de rutinas para "Rutina Gym".
 
-Flujo del grafo:
-1. parse_report     -> Extrae datos estructurados del reporte hablado/escrito del usuario
-                       (qué ejercicio hizo, peso, series, repeticiones, sensaciones).
-2. build_context    -> Arma el contexto completo: perfil del usuario + historial de progreso.
-3. evaluate_session -> El LLM compara lo reportado contra el perfil/historial y genera:
-                       - qué estuvo bien
-                       - qué le faltó
-                       - cómo puede mejorar
-4. format_response  -> Deja la respuesta lista para mostrar/leer en voz alta en la app.
+Flujo del grafo (optimizado para gastar la mitad de cuota de Gemini):
+1. parse_and_evaluate -> EN UNA SOLA llamada a Gemini: extrae los datos del
+                         reporte del usuario (ejercicio, peso, series, reps,
+                         sensaciones) Y genera la evaluación completa
+                         (qué estuvo bien, qué le faltó, cómo mejorar, alerta
+                         de salud), usando también el perfil y el historial.
+2. format_response    -> Deja la respuesta lista para mostrar/leer en voz alta.
+
+NOTA (cambio respecto a la versión anterior): antes esto eran 2 nodos
+("parse_report" y "evaluate_session"), cada uno con su propia llamada a
+Gemini, es decir, 2 llamadas por cada reporte. El límite gratuito diario de
+Gemini es de 20 llamadas/día, así que solo alcanzaba para 10 reportes al día
+en total. Esta versión combina ambos pasos en un solo prompt y una sola
+llamada, así que el mismo límite ahora alcanza para 20 reportes al día.
+Sigue usando Gemini (gemini-2.0-flash); no se cambió de proveedor.
 """
 
 import os
@@ -64,94 +70,35 @@ class EstadoAgente(TypedDict):
 
 def get_llm():
     return ChatGoogleGenerativeAI(
-        model="gemini-3.8-flash",
+        model="gemini-2.0-flash",
         temperature=0.3,
         google_api_key=os.getenv("GOOGLE_API_KEY"),
     )
-
-
-def extraer_texto(response) -> str:
-    """Algunos modelos devuelven response.content como texto simple,
-    otros como una lista de partes. Esta función normaliza ambos casos."""
-    contenido = response.content
-    if isinstance(contenido, str):
-        return contenido.strip()
-    if isinstance(contenido, list):
-        partes = []
-        for parte in contenido:
-            if isinstance(parte, str):
-                partes.append(parte)
-            elif isinstance(parte, dict):
-                partes.append(parte.get("text", ""))
-        return "".join(partes).strip()
-    return str(contenido).strip()
 
 
 # ---------------------------------------------------------------------------
 # 3. Nodos
 # ---------------------------------------------------------------------------
 
-def parse_report(state: EstadoAgente) -> EstadoAgente:
-    """Convierte el texto libre del usuario en datos estructurados."""
-    llm = get_llm()
-
-    prompt = f"""Extrae la información de este reporte de entrenamiento y devuélvela
-SOLO en formato JSON válido, sin texto adicional, con esta forma exacta:
-
-{{
-  "ejercicio": "nombre del ejercicio",
-  "peso_kg": numero,
-  "series": numero,
-  "repeticiones": numero,
-  "sensaciones": "lo que el usuario dijo sobre cómo se sintió (si lo mencionó, si no, string vacío)"
-}}
-
-Reporte del usuario:
-"{state['reporte_texto']}"
-"""
-    response = llm.invoke(prompt)
-    texto = extraer_texto(response)
-
-    # Limpieza por si el modelo agrega ```json ... ```
-    texto = texto.replace("```json", "").replace("```", "").strip()
-
-    try:
-        datos = json.loads(texto)
-    except json.JSONDecodeError:
-        datos = {
-            "ejercicio": "desconocido",
-            "peso_kg": 0,
-            "series": 0,
-            "repeticiones": 0,
-            "sensaciones": "",
-        }
-
-    state["reporte_estructurado"] = datos
-    return state
-
-
-def build_context(state: EstadoAgente) -> EstadoAgente:
-    """No llama al LLM: solo organiza perfil + historial para el siguiente nodo.
-    En producción, aquí es donde Bubble ya te habrá mandado perfil e historial
-    reales (no hay que hacer nada más, ya vienen en el estado inicial)."""
-    return state
-
-
-def evaluate_session(state: EstadoAgente) -> EstadoAgente:
-    """Nodo principal: compara el reporte contra el perfil y el historial,
-    y genera el feedback (bien / faltó / cómo mejorar)."""
+def parse_and_evaluate(state: EstadoAgente) -> EstadoAgente:
+    """UNA sola llamada a Gemini que extrae el reporte Y evalúa la sesión,
+    usando el perfil y el historial del usuario."""
     llm = get_llm()
     perfil = state["perfil"]
     historial = state["historial"]
-    reporte = state["reporte_estructurado"]
 
     historial_texto = "\n".join(
         f"- {h['fecha']}: {h['ejercicio']} — {h['peso_kg']}kg x {h['series']}x{h['repeticiones']}"
         for h in historial
     ) or "Sin sesiones previas registradas."
 
-    prompt = f"""Eres un entrenador personal experto y empático. Evalúa la sesión de
-entrenamiento que acaba de reportar el usuario, usando su perfil y su historial.
+    prompt = f"""Eres un entrenador personal experto y empático.
+
+PASO 1: Extrae del siguiente reporte de entrenamiento (texto libre del
+usuario) el ejercicio, peso usado, series, repeticiones y cómo se sintió.
+
+PASO 2: Con esos datos ya extraídos, evalúa la sesión usando el perfil y el
+historial del usuario que se dan abajo.
 
 PERFIL DEL USUARIO:
 - Nombre: {perfil['nombre']}
@@ -165,29 +112,43 @@ PERFIL DEL USUARIO:
 HISTORIAL DE SESIONES PREVIAS (mismo ejercicio u otros):
 {historial_texto}
 
-SESIÓN QUE ACABA DE REPORTAR:
-- Ejercicio: {reporte['ejercicio']}
-- Peso usado: {reporte['peso_kg']} kg
-- Series: {reporte['series']}
-- Repeticiones: {reporte['repeticiones']}
-- Cómo se sintió: {reporte.get('sensaciones') or 'no lo mencionó'}
+REPORTE QUE ACABA DE ESCRIBIR EL USUARIO:
+"{state['reporte_texto']}"
 
-Responde SOLO en este formato JSON, sin texto adicional:
+Responde SOLO en este formato JSON, sin texto adicional, con esta forma
+exacta (incluye ambas partes, "reporte" y "evaluacion"):
 
 {{
-  "que_estuvo_bien": "1-2 frases concretas y motivadoras",
-  "que_le_falto": "1-2 frases concretas, honestas, sin ser duro",
-  "como_mejorar": "1-2 frases con una recomendación accionable para la próxima sesión",
-  "alerta_salud": "string vacío, o un aviso breve SOLO si el peso/series parecen
-                   riesgosos dadas sus restricciones médicas o nivel"
+  "reporte": {{
+    "ejercicio": "nombre del ejercicio",
+    "peso_kg": numero,
+    "series": numero,
+    "repeticiones": numero,
+    "sensaciones": "lo que el usuario dijo sobre cómo se sintió (si lo mencionó, si no, string vacío)"
+  }},
+  "evaluacion": {{
+    "que_estuvo_bien": "1-2 frases concretas y motivadoras",
+    "que_le_falto": "1-2 frases concretas, honestas, sin ser duro",
+    "como_mejorar": "1-2 frases con una recomendación accionable para la próxima sesión",
+    "alerta_salud": "string vacío, o un aviso breve SOLO si el peso/series parecen riesgosos dadas sus restricciones médicas o nivel"
+  }}
 }}
 """
     response = llm.invoke(prompt)
-    texto = extraer_texto(response).replace("```json", "").replace("```", "").strip()
+    texto = response.content.strip().replace("```json", "").replace("```", "").strip()
 
     try:
-        evaluacion = json.loads(texto)
+        datos = json.loads(texto)
+        reporte = datos.get("reporte", {})
+        evaluacion = datos.get("evaluacion", {})
     except json.JSONDecodeError:
+        reporte = {
+            "ejercicio": "desconocido",
+            "peso_kg": 0,
+            "series": 0,
+            "repeticiones": 0,
+            "sensaciones": "",
+        }
         evaluacion = {
             "que_estuvo_bien": "Completaste tu sesión, ¡eso ya es un logro!",
             "que_le_falto": "No pude analizar el detalle completo esta vez.",
@@ -195,6 +156,7 @@ Responde SOLO en este formato JSON, sin texto adicional:
             "alerta_salud": "",
         }
 
+    state["reporte_estructurado"] = reporte
     state["evaluacion"] = evaluacion
     return state
 
@@ -204,9 +166,9 @@ def format_response(state: EstadoAgente) -> EstadoAgente:
     ev = state["evaluacion"]
 
     partes = [
-        f"✅ Lo que hiciste bien: {ev['que_estuvo_bien']}",
-        f"⚠️ Lo que te faltó: {ev['que_le_falto']}",
-        f"💡 Cómo mejorar: {ev['como_mejorar']}",
+        f"✅ Lo que hiciste bien: {ev.get('que_estuvo_bien', '')}",
+        f"⚠️ Lo que te faltó: {ev.get('que_le_falto', '')}",
+        f"💡 Cómo mejorar: {ev.get('como_mejorar', '')}",
     ]
     if ev.get("alerta_salud"):
         partes.append(f"🩺 Importante: {ev['alerta_salud']}")
@@ -222,15 +184,11 @@ def format_response(state: EstadoAgente) -> EstadoAgente:
 def build_graph():
     graph = StateGraph(EstadoAgente)
 
-    graph.add_node("parse_report", parse_report)
-    graph.add_node("build_context", build_context)
-    graph.add_node("evaluate_session", evaluate_session)
+    graph.add_node("parse_and_evaluate", parse_and_evaluate)
     graph.add_node("format_response", format_response)
 
-    graph.set_entry_point("parse_report")
-    graph.add_edge("parse_report", "build_context")
-    graph.add_edge("build_context", "evaluate_session")
-    graph.add_edge("evaluate_session", "format_response")
+    graph.set_entry_point("parse_and_evaluate")
+    graph.add_edge("parse_and_evaluate", "format_response")
     graph.add_edge("format_response", END)
 
     return graph.compile()
